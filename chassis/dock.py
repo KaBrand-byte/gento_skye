@@ -9,7 +9,7 @@ Rules: every turn / straight move is checked against the live 3-D lidar with the
 approach slides along the face (within the station's lat_window) to the nearest offset where the arms' path and
 work zone are clear, and never moves forward more than MAX_FWD.
 """
-import os, sys, time, math, json, subprocess, numpy as np, rclpy
+import os, sys, time, math, json, subprocess, threading, numpy as np, rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
@@ -166,6 +166,73 @@ def plan_done(step):
 
 def log(*a):
     print('[%s %6.1fs]' % (stamp(), time.time() - T0), *a, flush=True)
+    text = ' '.join(str(x) for x in a)
+    if text != 'LIDAR scan start':
+        LAST_LOG[0] = text                      # what the next lidar snapshot is taken for (scan records)
+
+
+LAST_LOG = ['']
+# every lidar snapshot of a job is kept (scans/<start>-<command>/NNN.npy, int16 mm, robot frame, + index.jsonl):
+# orin_task.sh copies those of a run next to its log and renders them (2026-11-26: 'save the inputs of every run')
+SCAN_ROOT = os.path.join(HERE, 'scans')
+SCAN_KEEP_MB = 1000                             # oldest job folders are removed beyond this (chassis disk ~14 GB free)
+SCAN = {'dir': None, 'n': 0, 'threads': []}
+
+
+def scan_dir():
+    if SCAN['dir'] is None:
+        name = time.strftime('%Y%m%d-%H%M%S') + '-' + '_'.join(
+            ''.join(ch for ch in a if ch.isalnum()) for a in sys.argv[1:3])
+        SCAN['dir'] = os.path.join(SCAN_ROOT, name)
+        os.makedirs(SCAN['dir'], exist_ok=True)
+    return SCAN['dir']
+
+
+def prune_scans(keep_mb=SCAN_KEEP_MB):
+    """Remove the oldest job folders until the rest fits in keep_mb."""
+    import shutil
+    try:
+        dirs = sorted(os.path.join(SCAN_ROOT, d) for d in os.listdir(SCAN_ROOT))
+    except OSError:
+        return
+    size = {d: sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)) for d in dirs if os.path.isdir(d)}
+    total = sum(size.values())
+    for d in dirs:
+        if total <= keep_mb * 1e6 or d == SCAN['dir']:
+            break
+        total -= size.get(d, 0); shutil.rmtree(d, ignore_errors=True)
+
+
+def save_scan(a, frames):
+    """Keep this snapshot (written on a thread: the planning does not wait for the disk)."""
+    try:
+        d = scan_dir()
+    except OSError as e:
+        log('scan not saved: %s' % e); return
+    i = SCAN['n']; SCAN['n'] += 1
+    try:                                        # the last pose received - no waiting in the timed path
+        q = _POSE[0].pose
+        pose = [round(q.position.x, 3), round(q.position.y, 3), round(math.degrees(q.orientation.z), 2)]
+    except Exception:
+        pose = None
+    meta = dict(i=i, file='%03d.npy' % i, t=round(time.time(), 3), stamp=full_stamp(time.time()), frames=frames,
+                points=int(len(a)), pose=pose, moves=MOVES[0], step=LAST_LOG[0][:160])
+
+    def write():
+        try:
+            np.save(os.path.join(d, meta['file']), np.clip(np.round(a * 1000.0), -32767, 32767).astype(np.int16))
+            with open(os.path.join(d, 'index.jsonl'), 'a') as fh:
+                fh.write(json.dumps(meta) + chr(10))
+            if i == 0:
+                prune_scans()
+        except Exception as e:
+            print('scan %d not saved: %r' % (i, e), flush=True)
+    th = threading.Thread(target=write, daemon=True); th.start(); SCAN['threads'].append(th)
+
+
+def flush_scans(timeout=5.0):
+    for th in SCAN['threads']:
+        th.join(timeout)
 
 
 def command_sent(step):
@@ -213,6 +280,7 @@ def cloud(fresh=False):
     a = a[np.isfinite(a).all(1)]
     _CACHE.update(moves=MOVES[0], t=time.time(), a=a)
     input_ready('lidar snapshot %d points, %d frames' % (len(a), len(C)))
+    save_scan(a, len(C))
     return a
 
 
@@ -1316,6 +1384,7 @@ def _crash(kind, value, tb):
 
 
 def _at_exit():
+    flush_scans()
     if CRASHED[0]:
         safe_stop('internal error')
     elif NAV_ACTIVE[0]:                         # an ABORT while the vendor navigation was still running

@@ -42,11 +42,12 @@ case "${1:-start}" in
       # chassis eth1 (the link to this Orin) and load: 2026-11-17 its MAC TX path hung and was reset 39 times in
       # 9 min (load 12-14 on 4 cores) - the bridge status and the stop were lost, the localisation reset
       E0=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" 'cat /sys/class/net/eth1/carrier_changes; cut -d" " -f1-3 /proc/loadavg' 2>/dev/null)
+      TS0=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" 'date +%s' 2>/dev/null)   # chassis clock: its scan folders
       GENTO_CYCLE="$i/$N" stdbuf -oL -eL python3 -u chassis/client/run_task_with_navigation.py \
         --config "${GENTO_TASK_CONFIG:-config/default.json}" --result "$RES" "$@" 2>&1 | tee -i -a "$BODY"
       rc=${PIPESTATUS[0]}; [ $rc -eq 0 ] && ok=$((ok + 1))
       echo "===== $(date '+%F %T') exit $rc" >> "$BODY"
-      OFF=""; NET=""
+      OFF=""; NET=""; SCAN_NOTE=""
       if [ -n "$L0" ]; then                     # the chassis side of the same run (docking jobs, run.log)
         { echo "===== chassis ~/gento_dock/run.log from line $((L0 + 1))"
           ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" "tail -n +$((L0 + 1)) ~/gento_dock/run.log"; } >> "$BODY" 2>&1
@@ -57,6 +58,20 @@ case "${1:-start}" in
         if [ -n "$C0" ] && [ -n "$C1" ] && [ "$C1" -gt "$C0" ]; then
           { echo "===== chassis kernel log (eth1)"; ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" \
               'dmesg -T | grep -E "eth1|tx_fifo|tx queue" | tail -n 60'; } >> "$BODY" 2>&1
+        fi
+        # every lidar snapshot the chassis jobs of this run took (dock.py scans/), next to this log; images rendered
+        # in the background (scan_view.py -> SCANS/index.html) so the next run does not wait for them
+        SCANS="${TLOG%.log}-scans"; SCAN_NOTE=""
+        if [ -n "$TS0" ]; then
+          JOBS=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" "cd ~/gento_dock/scans 2>/dev/null && find . -mindepth 1 -maxdepth 1 -type d -newermt @$((TS0 - 2))" 2>/dev/null | sed 's#^\./#scans/#' | sort | tr -s '\n' ' ')
+          if [ -n "${JOBS// /}" ]; then
+            mkdir -p "$SCANS"
+            ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" "cd ~/gento_dock && tar -cf - robot_model.json stations.json $JOBS" 2>/dev/null | tar -xf - -C "$SCANS"
+            NSC=$(cat "$SCANS"/scans/*/index.jsonl 2>/dev/null | wc -l)
+            SCAN_NOTE="lidar snapshots of this run: $NSC  ->  $(basename "$SCANS")/ (images: index.html, rendered in the background)"
+            echo "===== $SCAN_NOTE" >> "$BODY"
+            (nohup python3 chassis/client/scan_view.py "$SCANS" > "$SCANS/render.log" 2>&1 &)
+          fi
         fi
         T1=$(date +%s.%N); TC=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$CH" 'date +%s.%N' 2>/dev/null); T2=$(date +%s.%N)
         [ -n "$TC" ] && OFF=$(python3 -c "print('%.3f' % (($T1 + $T2) / 2 - $TC))")     # Orin clock - chassis clock
@@ -69,6 +84,7 @@ case "${1:-start}" in
       python3 chassis/client/response_summary.py "$BODY" --place "$PLACE" ${OFF:+--offset "$OFF"} --name "$(basename "$TLOG")" \
         --csv "$REPO/runs/response_times.csv" > "$TLOG.head" 2>&1
       [ -n "$NET" ] && echo "$NET" >> "$TLOG.head"
+      [ -n "$SCAN_NOTE" ] && echo "$SCAN_NOTE" >> "$TLOG.head"
       cat "$TLOG.head"
       { cat "$TLOG.head"; echo; cat "$BODY"; } > "$TLOG" && rm -f "$TLOG.head" "$BODY"
       echo "log: $TLOG"
